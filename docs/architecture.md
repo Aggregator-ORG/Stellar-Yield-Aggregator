@@ -4,18 +4,19 @@
 
 People in high-inflation economies need yield on dollar-denominated savings. Stellar has multiple liquidity pools offering different APYs, but users must manually move funds between them to chase the best rate. This protocol automates that.
 
+---
+
 ## System Overview
 
 ```
-User
-  │  deposit(USDC, amount)
+User (browser / CLI)
+  │  deposit(USDC, amount)  /  withdraw(shares)
   ▼
 ┌─────────────────────────────────┐
 │         Vault Contract          │
 │                                 │
 │  - accepts USDC deposits        │
-│  - mints shares proportional    │
-│    to deposit / total NAV       │
+│  - mints shares (NAV model)     │
 │  - burns shares on withdrawal   │
 │  - holds all user funds         │
 └────────────────┬────────────────┘
@@ -25,7 +26,7 @@ User
 │       Aggregator Contract       │
 │                                 │
 │  - maintains pool registry      │
-│  - reads APY from each pool     │
+│  - tracks APY per pool          │
 │  - selects highest-yield pool   │
 │  - instructs vault to move funds│
 └────────────────┬────────────────┘
@@ -37,91 +38,102 @@ User
 └─────────────────────────────────┘
 ```
 
+---
+
 ## Contract Breakdown
 
 ### `contracts/vault`
-Holds all user funds. Issues and burns shares. Only the aggregator can trigger rebalancing.
 
 | Function | Description | Status |
 |----------|-------------|--------|
 | `initialize(token, aggregator)` | One-time setup | ✅ |
-| `deposit(depositor, amount)` | Mint shares, transfer USDC in | 🔲 |
-| `withdraw(withdrawer, shares)` | Burn shares, transfer USDC out | 🔲 |
-| `balance(account)` | Returns share balance | ✅ |
-| `total_shares()` | Returns total shares outstanding | ✅ |
+| `deposit(depositor, amount)` | Mint shares, pull USDC in | ✅ |
+| `withdraw(withdrawer, shares)` | Burn shares, push USDC out | ✅ |
+| `balance(account)` | Share balance of account | ✅ |
+| `total_shares()` | Total shares outstanding | ✅ |
 
-**Storage:**
-
-| Key | Type | Description |
-|-----|------|-------------|
-| `Token` | `Address` | USDC token contract |
-| `Aggregator` | `Address` | Authorised aggregator |
-| `TotalShares` | `i128` | Total shares outstanding |
-| `Shares(Address)` | `i128` | Per-user share balance |
-
----
+**Storage keys:** `Token`, `Aggregator`, `TotalShares`, `Shares(Address)`
 
 ### `contracts/aggregator`
-Manages pool registry and rebalancing logic. Admin-controlled.
 
 | Function | Description | Status |
 |----------|-------------|--------|
 | `initialize(admin, vault)` | One-time setup | ✅ |
-| `register_pool(pool, apy_bps)` | Add a pool to the registry | ✅ |
-| `get_pools()` | List all registered pools | ✅ |
-| `rebalance()` | Move funds to highest-APY pool | 🔲 |
-| `update_apy(pool, apy_bps)` | Update a pool's APY estimate | 🔲 |
+| `register_pool(pool, apy_bps)` | Add pool to registry | ✅ |
+| `get_pools()` | List all pools | ✅ |
+| `update_apy(pool, apy_bps)` | Update pool APY estimate | ✅ |
+| `rebalance()` | Move funds to highest-APY pool | 🔲 contributor issue |
 
-**Storage:**
-
-| Key | Type | Description |
-|-----|------|-------------|
-| `Admin` | `Address` | Admin address |
-| `Vault` | `Address` | Vault contract address |
-| `Pools` | `Vec<PoolInfo>` | Registered pools with APY |
-| `ActivePool` | `Address` | Currently active pool |
-
----
+**Storage keys:** `Admin`, `Vault`, `Pools`, `ActivePool`
 
 ### `sdk`
-Typed Rust client helpers for off-chain scripts and integration tests.
 
 | Module | Description | Status |
 |--------|-------------|--------|
-| `sdk/src/vault.rs` | `VaultClient` — deposit, withdraw, balance | 🔲 |
-| `sdk/src/aggregator.rs` | `AggregatorClient` — rebalance, register_pool | 🔲 |
+| `VaultClient` | deposit, withdraw, balance | 🔲 contributor issue |
+| `AggregatorClient` | rebalance, register_pool | 🔲 contributor issue |
 
 ---
 
 ## Share Pricing (NAV Model)
 
-Shares use a Net Asset Value model:
-
 ```
-shares_minted = (amount / total_assets) * total_shares
+# Deposit
+shares_minted = amount * total_shares / total_assets
+# First deposit: shares_minted = amount (1:1)
 
-# First deposit: total_shares = 0, so shares_minted = amount (1:1)
-
-withdrawal_amount = (shares / total_shares) * total_assets
+# Withdrawal
+amount_returned = shares * total_assets / total_shares
 ```
 
-As yield accrues in the active pool, `total_assets` grows while `total_shares` stays constant — so each share is worth more over time.
+As yield accrues, `total_assets` grows while `total_shares` stays constant — each share is worth more over time.
 
 ---
 
-## Key Design Decisions
+## Versioned Roadmap
 
-**Vault holds funds, aggregator routes them**
-Separation of concerns: the vault is a simple accounting contract, the aggregator is the strategy layer. This makes each independently auditable.
+### v1 — Core Protocol (current)
+**Goal:** Working deposit/withdraw with manual rebalancing.
 
-**APY stored on-chain, updated by admin**
-APY estimates are stored in the aggregator's pool registry and updated by the admin (or a keeper bot). This avoids oracle complexity in v1 while still enabling automated rebalancing.
+- ✅ Vault: deposit, withdraw, share accounting
+- ✅ Aggregator: pool registry, APY tracking
+- 🔲 Aggregator: `rebalance` — select best pool, update active pool
+- 🔲 SDK: typed clients for both contracts
+- 🔲 Tests: full deposit → rebalance → withdraw integration test
 
-**Shares as accounting units**
-Users hold shares, not raw token amounts. This means yield accrues automatically — users don't need to claim or compound manually.
+### v2 — Automated Rebalancing
+**Goal:** Rebalancing happens automatically without manual keeper calls.
 
-**Admin-gated pool registration**
-Only the admin can add or remove pools. This prevents malicious pools from being registered. Future versions can add a governance mechanism.
+- Cross-contract calls: aggregator instructs vault to move funds between pools
+- Keeper bot (off-chain script) calls `rebalance` on a schedule
+- Rebalance threshold: only rebalance if APY difference exceeds N basis points
+- On-chain event emission for rebalance actions
+
+### v3 — UI Dashboard
+**Goal:** Non-technical users can deposit and track yield in a browser.
+
+- React/TypeScript dashboard (`Aggregator-ORG/Stellar-Yield-Aggregator-UI`)
+- Connect Freighter wallet
+- Deposit / withdraw USDC
+- Live APY display per pool
+- User share balance and estimated USD value
+
+### v4 — Governance & Fee Mechanism
+**Goal:** Protocol is community-governed and self-sustaining.
+
+- Protocol fee: N% of yield goes to a treasury address
+- Governance: pool registration requires a vote (multisig or token-weighted)
+- Emergency pause: admin can halt deposits/withdrawals
+- Fee distribution to stakers
+
+### v4+ — Advanced Features
+**Goal:** Institutional-grade yield aggregation.
+
+- Multi-asset support: USDC, EURC, other stablecoins
+- Cross-protocol routing: route to Blend, Phoenix, or other Stellar DeFi protocols
+- Yield history charts (requires off-chain indexer)
+- Mobile-friendly UI
+- Audit and mainnet deployment
 
 ---
 
@@ -144,4 +156,4 @@ Only the admin can add or remove pools. This prevents malicious pools from being
 cargo test --all
 ```
 
-No network required — all tests use `soroban-sdk`'s in-process test environment.
+No network required — all tests use `soroban-sdk`'s in-process test environment (`Env::default()`).
