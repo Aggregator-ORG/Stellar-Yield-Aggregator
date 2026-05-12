@@ -1,0 +1,14 @@
+[package]
+name = "vault"
+version = "0.1.0"
+edition = "2021"
+description = "Vault contract — holds user deposits and tracks shares"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true }
