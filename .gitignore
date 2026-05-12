@@ -13,7 +13,8 @@ Thumbs.db
 
 # Env / secrets
 .env
-*.env.*
+.env.local
+.env.production
 secrets/
 
 # Issue management scripts (maintainer-only)
