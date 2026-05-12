@@ -1,48 +1,23 @@
 //! Aggregator contract — routes vault funds to the highest-yield Stellar liquidity pool.
-//!
-//! The aggregator reads APY estimates from registered pools, selects the best one,
-//! and moves the vault's funds there. It is the only contract authorised to call
-//! `vault.rebalance`.
-//!
-//! # Roles
-//! - **Admin** — registers/removes pools, sets rebalance threshold
-//! - **Keeper** — calls `rebalance` (can be automated via a cron job)
 
 #![no_std]
 
 use soroban_sdk::{contract, contractimpl, contracttype, vec, Address, Env, Vec};
 
-// ---------------------------------------------------------------------------
-// Storage keys
-// ---------------------------------------------------------------------------
-
 #[contracttype]
 pub enum DataKey {
-    /// Admin address.
     Admin,
-    /// Registered pool addresses.
     Pools,
-    /// The vault contract address.
     Vault,
-    /// Address of the currently active pool.
     ActivePool,
 }
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-/// A registered liquidity pool with its last known APY (basis points, e.g. 500 = 5%).
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct PoolInfo {
     pub address: Address,
     pub apy_bps: u32,
 }
-
-// ---------------------------------------------------------------------------
-// Contract
-// ---------------------------------------------------------------------------
 
 #[contract]
 pub struct AggregatorContract;
@@ -87,28 +62,83 @@ impl AggregatorContract {
             .unwrap_or(vec![&env])
     }
 
-    /// Selects the highest-APY pool and moves vault funds there if it differs
-    /// from the currently active pool.
+    /// Updates the APY estimate for a registered pool. Admin only.
+    pub fn update_apy(env: Env, pool: Address, apy_bps: u32) {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
+        let mut pools: Vec<PoolInfo> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Pools)
+            .unwrap_or(vec![&env]);
+
+        for i in 0..pools.len() {
+            let mut p = pools.get(i).unwrap();
+            if p.address == pool {
+                p.apy_bps = apy_bps;
+                pools.set(i, p);
+                env.storage().instance().set(&DataKey::Pools, &pools);
+                return;
+            }
+        }
+        panic!("pool not found");
+    }
+
+    /// Selects the highest-APY pool and moves vault funds there.
     ///
     /// # TODO
     /// 1. Iterate registered pools, find the one with the highest `apy_bps`
     /// 2. If it differs from `ActivePool`, call vault to withdraw from current pool
-    /// 3. Deposit into the new best pool
-    /// 4. Update `ActivePool`
+    /// 3. Deposit into the new best pool and update `ActivePool`
     pub fn rebalance(env: Env) {
-        // TODO: select best pool and rebalance vault funds
         let _ = env;
         todo!("AggregatorContract::rebalance: select best pool and move vault funds")
     }
+}
 
-    /// Updates the APY estimate for a registered pool. Admin only.
-    ///
-    /// # TODO
-    /// Find the pool by address in the `Pools` vec and update its `apy_bps`.
-    pub fn update_apy(env: Env, pool: Address, apy_bps: u32) {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        admin.require_auth();
-        let _ = (pool, apy_bps);
-        todo!("AggregatorContract::update_apy: find pool and update apy_bps")
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::{testutils::Address as _, Address, Env};
+
+    fn setup() -> (Env, Address, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let vault = Address::generate(&env);
+        let contract_id = env.register_contract(None, AggregatorContract);
+        let client = AggregatorContractClient::new(&env, &contract_id);
+        client.initialize(&admin, &vault);
+        (env, contract_id, admin, vault)
+    }
+
+    #[test]
+    fn test_register_and_get_pools() {
+        let (env, contract_id, _admin, _vault) = setup();
+        let client = AggregatorContractClient::new(&env, &contract_id);
+        let pool = Address::generate(&env);
+
+        client.register_pool(&pool, &500u32);
+        let pools = client.get_pools();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools.get(0).unwrap().apy_bps, 500);
+    }
+
+    #[test]
+    fn test_update_apy() {
+        let (env, contract_id, _admin, _vault) = setup();
+        let client = AggregatorContractClient::new(&env, &contract_id);
+        let pool = Address::generate(&env);
+
+        client.register_pool(&pool, &300u32);
+        client.update_apy(&pool, &750u32);
+
+        let pools = client.get_pools();
+        assert_eq!(pools.get(0).unwrap().apy_bps, 750);
     }
 }

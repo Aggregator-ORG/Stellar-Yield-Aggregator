@@ -10,7 +10,7 @@
 
 #![no_std]
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
+use soroban_sdk::{contract, contractimpl, contracttype, token, Address, Env};
 
 // ---------------------------------------------------------------------------
 // Storage keys
@@ -18,13 +18,9 @@ use soroban_sdk::{contract, contractimpl, contracttype, Address, Env};
 
 #[contracttype]
 pub enum DataKey {
-    /// Total shares outstanding.
     TotalShares,
-    /// Share balance for a given user.
     Shares(Address),
-    /// The stablecoin token contract address.
     Token,
-    /// The authorised aggregator contract address.
     Aggregator,
 }
 
@@ -53,8 +49,6 @@ pub struct VaultContract;
 #[contractimpl]
 impl VaultContract {
     /// Initialises the vault with the stablecoin token and aggregator addresses.
-    ///
-    /// Must be called once before any other function.
     pub fn initialize(env: Env, token: Address, aggregator: Address) {
         if env.storage().instance().has(&DataKey::Token) {
             panic!("already initialized");
@@ -68,29 +62,93 @@ impl VaultContract {
 
     /// Deposits `amount` of the stablecoin and mints shares to `depositor`.
     ///
-    /// Shares minted = (amount / total_assets) * total_shares
+    /// Shares minted = (amount / total_assets) * total_shares.
     /// On first deposit, shares minted = amount (1:1).
-    ///
-    /// # TODO
-    /// 1. Call `token.transfer_from(depositor, env.current_contract_address(), amount)`
-    /// 2. Calculate shares using current NAV
-    /// 3. Update `Shares(depositor)` and `TotalShares`
     pub fn deposit(env: Env, depositor: Address, amount: i128) -> i128 {
         depositor.require_auth();
-        let _ = (env, amount);
-        todo!("VaultContract::deposit: transfer token, calculate and mint shares")
+        assert!(amount > 0, "amount must be positive");
+
+        let token_id: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        let token = token::Client::new(&env, &token_id);
+
+        // Pull tokens from depositor into the vault
+        token.transfer_from(
+            &env.current_contract_address(),
+            &depositor,
+            &env.current_contract_address(),
+            &amount,
+        );
+
+        // Calculate shares to mint
+        let total_shares: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TotalShares)
+            .unwrap_or(0);
+        let total_assets = token.balance(&env.current_contract_address());
+
+        let shares = if total_shares == 0 {
+            amount // first deposit: 1:1
+        } else {
+            // shares = amount * total_shares / (total_assets - amount)
+            // total_assets already includes the deposited amount
+            let prior_assets = total_assets - amount;
+            if prior_assets == 0 {
+                amount
+            } else {
+                amount * total_shares / prior_assets
+            }
+        };
+
+        // Update balances
+        let current: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Shares(depositor.clone()))
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::Shares(depositor), &(current + shares));
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalShares, &(total_shares + shares));
+
+        shares
     }
 
     /// Burns `shares` from `withdrawer` and returns the underlying stablecoin amount.
-    ///
-    /// # TODO
-    /// 1. Verify withdrawer has sufficient shares
-    /// 2. Calculate underlying amount = (shares / total_shares) * total_assets
-    /// 3. Burn shares, transfer stablecoin back to withdrawer
     pub fn withdraw(env: Env, withdrawer: Address, shares: i128) -> i128 {
         withdrawer.require_auth();
-        let _ = (env, shares);
-        todo!("VaultContract::withdraw: burn shares, transfer underlying stablecoin")
+        assert!(shares > 0, "shares must be positive");
+
+        let current: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Shares(withdrawer.clone()))
+            .unwrap_or(0);
+        assert!(current >= shares, "insufficient shares");
+
+        let token_id: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        let token = token::Client::new(&env, &token_id);
+
+        let total_shares: i128 = env.storage().instance().get(&DataKey::TotalShares).unwrap();
+        let total_assets = token.balance(&env.current_contract_address());
+
+        // amount = shares * total_assets / total_shares
+        let amount = shares * total_assets / total_shares;
+
+        // Burn shares
+        env.storage()
+            .instance()
+            .set(&DataKey::Shares(withdrawer.clone()), &(current - shares));
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalShares, &(total_shares - shares));
+
+        // Transfer tokens back to withdrawer
+        token.transfer(&env.current_contract_address(), &withdrawer, &amount);
+
+        amount
     }
 
     /// Returns the share balance of `account`.
@@ -107,5 +165,65 @@ impl VaultContract {
             .instance()
             .get(&DataKey::TotalShares)
             .unwrap_or(0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::{testutils::Address as _, Address, Env};
+
+    fn setup() -> (Env, Address, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let admin = Address::generate(&env);
+        let user = Address::generate(&env);
+
+        // Deploy a Stellar asset contract (SAC) as the stablecoin
+        let sac = env.register_stellar_asset_contract_v2(admin.clone());
+        let token_id = sac.address().clone();
+        let token_admin = token::StellarAssetClient::new(&env, &token_id);
+        token_admin.mint(&user, &10_000i128);
+
+        // Deploy vault
+        let vault_id = env.register_contract(None, VaultContract);
+        let vault = VaultContractClient::new(&env, &vault_id);
+        vault.initialize(&token_id, &admin);
+
+        // Approve vault to pull tokens from user
+        let token = token::Client::new(&env, &token_id);
+        token.approve(&user, &vault_id, &10_000i128, &200u32);
+
+        (env, vault_id, token_id, user)
+    }
+
+    #[test]
+    fn test_deposit_mints_shares() {
+        let (env, vault_id, _token_id, user) = setup();
+        let vault = VaultContractClient::new(&env, &vault_id);
+
+        let shares = vault.deposit(&user, &1_000i128);
+        assert_eq!(shares, 1_000); // first deposit: 1:1
+        assert_eq!(vault.balance(&user), 1_000);
+        assert_eq!(vault.total_shares(), 1_000);
+    }
+
+    #[test]
+    fn test_withdraw_returns_tokens() {
+        let (env, vault_id, token_id, user) = setup();
+        let vault = VaultContractClient::new(&env, &vault_id);
+        let token = token::Client::new(&env, &token_id);
+
+        vault.deposit(&user, &1_000i128);
+        let returned = vault.withdraw(&user, &500i128);
+
+        assert_eq!(returned, 500);
+        assert_eq!(vault.balance(&user), 500);
+        assert_eq!(token.balance(&user), 9_500); // 10_000 - 1_000 + 500
     }
 }
