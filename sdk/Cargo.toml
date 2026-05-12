@@ -1,0 +1,8 @@
+[package]
+name = "yield-aggregator-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "Client SDK — typed helpers for interacting with the yield aggregator contracts"
+
+[dependencies]
+soroban-sdk = { workspace = true }
